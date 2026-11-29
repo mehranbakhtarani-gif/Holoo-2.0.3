@@ -126,3 +126,57 @@
 - تست Restore/ACK با interleaving کنترل‌شده و fault injection در مرزهای قبل/بعد از ACK.
 
 تا رفع blocker امنیتی و اجرای این تست‌ها، وضعیت همچنان **NO-GO برای Cutover** است؛ حتی اگر تست‌های فعلی جاوااسکریپت موفق باشند.
+
+
+## ممیزی read-only اتصال Supabase در 2026-11-29
+
+### تعیین پروژه
+
+از بین پروژه‌های قابل مشاهده، پروژه `Holoo pro` با شناسه مرجع `qsdlthvnfmjbodtdkbqc` دارای جدول‌های `public.holoo_sync` و `public.holoo_operation_log` و تاریخچه Migration منطبق با این مسیر است؛ از جمله `20261118075529 multi_device_operation_journal` و چهار Migration تکمیلی ثبت‌شده تا `20261119203748`. این پروژه به‌عنوان هدف ممیزی read-only این سند انتخاب شد. پروژه جداگانه `Billion` ساختار و تاریخچه متفاوتی دارد و در این ممیزی هدف تغییر قرار نگرفت.
+
+### وضعیت مشاهده‌شده در پروژه Holoo pro
+
+- پروژه در وضعیت `ACTIVE_HEALTHY` و PostgreSQL 17.12 است.
+- جدول `holoo_sync` فعال است، RLS آن روشن است و شمارش تقریبی متادیتای جدول 1 ردیف را نشان می‌دهد.
+- جدول `holoo_operation_log` فعال است، RLS آن روشن است و شمارش تقریبی متادیتای جدول 62 ردیف را نشان می‌دهد.
+- هیچ مقدار حسابداری یا payload رکوردها خوانده نشد؛ این ممیزی فقط metadata، policy، grant، function definition و migration history را خوانده است.
+
+### یافته بحرانی تأییدشده در دیتابیس زنده
+
+**1. `holoo_sync` عملاً برای نقش عمومی باز است.**
+
+Policy زنده با نام `Allow public access` برای `PUBLIC` و command برابر `ALL` دارای `USING (true)` و `WITH CHECK (true)` است. علاوه بر آن، نقش‌های `anon` و `authenticated` روی جدول مجوزهای `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES` و `TRIGGER` دارند. بنابراین روشن بودن RLS به‌تنهایی محافظت ایجاد نکرده؛ policy فعلی تمام ردیف‌ها و عملیات را مجاز می‌کند. این یک ریسک بحرانی محرمانگی و یکپارچگی برای snapshot اصلی است.
+
+**2. `holoo_operation_log` برای نقش‌های عمومی قابل خواندن و درج است.**
+
+Policyهای زنده `holoo_operation_log_client_select` و `holoo_operation_log_client_insert` به `anon` و `authenticated` تعلق دارند؛ شرط SELECT برابر `true` و شرط INSERT نیز `true` است. این یعنی metadata و تاریخچه عملیات برای نقش عمومی قابل خواندن است و درج رویدادهای غیرقابل‌اعتماد از این نقش‌ها ممکن است. Trigger append-only مانع UPDATE/DELETE عادی می‌شود، اما به‌تنهایی جلوی INSERT جعلی را نمی‌گیرد.
+
+**3. RPC اصلی از نوع SECURITY INVOKER است، اما همچنان برای anon و authenticated قابل اجراست.**
+
+تابع `holoo_apply_state_operation` با `SECURITY INVOKER` تعریف شده و ACL فعلی EXECUTE را برای `anon` و `authenticated` نگه می‌دارد. این تابع در محیطی اجرا می‌شود که policy و grantهای بالا اجازه دسترسی عمومی می‌دهند؛ بنابراین صرف INVOKER بودن، مجوزدهی نامحدود جدول‌ها را اصلاح نمی‌کند.
+
+**4. دو هشدار دیگر Security Advisor نیازمند بازبینی‌اند.**
+
+- `holoo_is_active_member(uuid)` یک تابع `SECURITY DEFINER` است و در ACL فعلی برای `anon` و `authenticated` قابل اجراست. بدنه آن membership را با `auth.uid()` و `active = true` بررسی می‌کند؛ این شرط مفید است، اما باید روشن شود چرا اجرای anon مجاز است و آیا تمام callerها واقعاً به این endpoint نیاز دارند.
+- `rls_auto_enable()` نیز در ACL فعلی EXECUTE عمومی دارد و `SECURITY DEFINER` است. این تابع از نوع event trigger است و نباید به‌عنوان endpoint عمومی برنامه در نظر گرفته شود؛ مجوزهای آن باید حداقلی شوند و event-trigger وابسته حفظ شود.
+
+Security Advisor همچنین هشدارهایی درباره توابع SECURITY DEFINER در زیرسامانه `billion_*`، سیاست‌های anonymous access و غیرفعال بودن Leaked Password Protection گزارش می‌کند. این موارد در محدوده اصلاح مستقیم این PR نیستند و باید جداگانه triage شوند.
+
+### تصمیم و محدوده اصلاح
+
+**NO-GO برای Cutover و NO-GO برای اجرای اصلاح روی پروژه زنده تا زمان تأیید مدل احراز هویت و سازگاری کلاینت‌ها.**
+
+محدودسازی مستقیم دسترسی `anon` به `holoo_sync` یا `holoo_operation_log` می‌تواند نسخه فعلی کلاینت را از sync خارج کند؛ در مقابل، نگه‌داشتن policy عمومی، داده و تاریخچه را در معرض تغییر/خواندن عمومی قرار می‌دهد. پیش از انتخاب سیاست نهایی باید از روی کد کلاینت و deployment config مشخص شود که آیا برنامه از Supabase Auth session استفاده می‌کند، یا عمداً به anon key و دسترسی بدون ورود متکی است؛ همچنین باید مسیر read/write قدیمی و RPC جدید فهرست شود.
+
+اصلاح پیشنهادی به‌صورت مرحله‌ای:
+
+1. طراحی مسیر سازگار: احراز هویت کاربر/دستگاه و اتصال آن به عضویت شرکت؛ از actor/device_id ارسالی کلاینت به‌تنهایی به‌عنوان هویت قابل اعتماد استفاده نشود.
+2. انتقال دسترسی‌های لازم به RPCهای محدود و اعتبارسنجی‌شده؛ دسترسی مستقیم جدول به نقش‌های عمومی فقط در صورت نیاز دقیق و با policy مالکیت/شرکت حفظ شود.
+3. برای `holoo_operation_log` درج مستقیم عمومی حذف شود و ثبت رویداد فقط در همان تراکنش RPC مورد اعتماد انجام شود؛ خواندن تاریخچه نیز بر اساس شرکت/عضویت محدود گردد.
+4. برای `holoo_sync` policy عمومی ALL حذف شود، اما فقط پس از آماده‌شدن مسیر جایگزین کلاینت و آزمون سازگاری نسخه‌های فعلی.
+5. مجوز EXECUTE توابع SECURITY DEFINER غیرضروری از `anon` و `PUBLIC` سلب شود؛ توابع موردنیاز فقط برای نقش و caller ضروری باقی بمانند.
+6. در محیط آزمایشی، تست منفی با anon، تست دسترسی cross-company، تست عضویت معتبر، تست legacy client، و تست RPC برای operation replay/conflict اجرا شود.
+
+### محدودیت تأیید
+
+این مرحله فقط metadata و تعریف‌های امنیتی زنده را خواند. هیچ policy، grant، function، table، row یا migration تغییر نکرد. هیچ تست write-path، تست API با anon token، تست حساب کاربری واقعی یا تست چنددستگاهی اجرا نشد. نتیجه قطعی این ممیزی وجود misconfiguration در policy/grant است؛ اما اثر دقیق اصلاح روی نسخه فعلی کلاینت هنوز با تست سازگاری تعیین نشده است.
